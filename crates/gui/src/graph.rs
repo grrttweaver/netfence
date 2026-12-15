@@ -15,6 +15,8 @@ pub enum Node {
     Target(Target),
     /// Any peer but a container, which is always a `Target`.
     Peer(Peer),
+    /// A physical network adapter, by its interface. Only there to be looked at: no rule refers to one.
+    Adapter(String),
 }
 
 impl Node {
@@ -33,7 +35,7 @@ impl Node {
     fn as_peer(&self) -> Option<Peer> {
         match self {
             Node::Target(Target::Container(name)) => Some(Peer::Container { name: name.clone() }),
-            Node::Target(Target::App(_)) => None,
+            Node::Target(Target::App(_)) | Node::Adapter(_) => None,
             Node::Peer(peer) => Some(peer.clone()),
         }
     }
@@ -57,6 +59,7 @@ impl Node {
             // The rest of the name is the same for all devices.
             Node::Peer(Peer::Device { name }) => name.split('.').next().unwrap_or(name).into(),
             Node::Peer(Peer::Tunnel { id }) => config.tunnel(id).map_or(id, |t| &t.name).clone(),
+            Node::Adapter(interface) => interface.clone(),
         }
     }
 }
@@ -224,6 +227,7 @@ impl Graph {
         }
         match (&link.from, &link.to) {
             (a, b) if a == b => Err("A node cannot be connected to itself"),
+            (Node::Adapter(_), _) | (_, Node::Adapter(_)) => Err("Adapters are only shown. Rules cannot refer to them yet"),
             (Node::Peer(_), Node::Peer(_)) => Err("One end has to be a container or an application"),
             (Node::Peer(Peer::Tunnel { .. }), _) => Err("Tunnels only carry outgoing connections"),
             (Node::Peer(Peer::Domain { .. }), _) => Err("Domain names only work as a destination"),
@@ -299,6 +303,7 @@ impl Graph {
                     hint = Some(Hint { text, block_rest: None });
                 }
             }
+            Node::Adapter(_) => {}
         }
         hint
     }
@@ -638,5 +643,15 @@ mod tests {
             let spots: BTreeSet<String> = layout.values().map(|p| format!("{p:?}")).collect();
             assert_eq!(spots.len(), layout.len());
         }
+    }
+
+    #[test]
+    fn adapters_take_no_wires() {
+        let (g, adapter) = (Graph::default(), Node::Adapter("eth0".into()));
+        for link in [Link { from: Node::container("web"), to: adapter.clone() }, Link { from: adapter.clone(), to: Node::container("web") }] {
+            assert!(g.can_connect(&link).is_err());
+        }
+        // Positions are saved by node, so this is what older maps will contain.
+        assert_eq!(serde_json::to_string(&adapter).unwrap(), r#"{"adapter":"eth0"}"#);
     }
 }

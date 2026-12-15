@@ -22,7 +22,7 @@ use crate::ruleset::{self, Facts, TABLE};
 use crate::sys::{self, log, NetNs, NsId};
 use crate::tunnel::{self, Tunnels};
 use crate::vpn::{self, Netbird};
-use crate::{appnet, Options};
+use crate::{adapter, appnet, Options};
 
 /// How often to check for drift: briskly while someone is watching, lazily otherwise.
 const TICK_WATCHED: Duration = Duration::from_secs(2);
@@ -32,6 +32,9 @@ const NETBIRD_REFRESH: Duration = Duration::from_secs(10);
 const KILL_AFTER: Duration = Duration::from_secs(3);
 
 const HOST_NETWORK: &str = "It shares the host's network, so a policy would firewall the whole machine.";
+
+/// What Docker Desktop calls the computer it runs on, as seen from inside its virtual machine.
+const DESKTOP_HOST: [&str; 2] = ["host.docker.internal", "gateway.docker.internal"];
 
 const NAMES_OUTSIDE: &str = "Names are looked up outside the tunnel, so your usual DNS server sees them.";
 
@@ -284,6 +287,15 @@ impl Engine {
         }
     }
 
+    /// What is known about this machine, apart from its containers.
+    fn facts(&self) -> Facts {
+        let mut facts = Facts { host: host_addresses(), ..vpn_facts(&self.state) };
+        if self.options.docker_desktop {
+            facts.host.extend(DESKTOP_HOST.iter().filter_map(|name| self.resolved.get(*name)).flatten());
+        }
+        facts
+    }
+
     /// Bring every namespace in line with the configuration.
     fn reconcile(&mut self) {
         let list = match self.docker.containers() {
@@ -300,7 +312,14 @@ impl Engine {
             log(e);
             vec![]
         });
-        let mut facts = Facts { host: host_addresses(), ..vpn_facts(&self.state) };
+        // Those of Docker Desktop's virtual machine would only be mistaken for the ones of the computer around it.
+        if !self.options.docker_desktop {
+            self.state.adapters = adapter::detect().unwrap_or_else(|e| {
+                log(e);
+                vec![]
+            });
+        }
+        let mut facts = self.facts();
         for c in list.iter().flatten().filter(|c| c.running) {
             facts.containers.insert(c.name.clone(), c.ips.clone());
         }
@@ -406,7 +425,7 @@ impl Engine {
         // Read once per start: the container can write to this file and must not widen its own policy.
         let resolvers = match &previous {
             Some(p) => p.resolvers.clone(),
-            None => sys::parse_resolv_conf(&fs::read_to_string(&details.resolv_conf).unwrap_or_default()),
+            None => sys::parse_resolv_conf(&read_of_docker(&details.resolv_conf).unwrap_or_default()),
         };
         facts.resolvers = resolvers.clone();
         let tunnels = tunnel::wanted(&self.config, policy);
@@ -523,7 +542,7 @@ impl Engine {
             let used = self.apps.values().map(|a| a.slot).collect();
             let slot = appnet::free_slot(&used).ok_or("too many applications are running")?;
             let tunnels = tunnel::wanted(&self.config, &policy);
-            let mut facts = Facts { host: host_addresses(), ..vpn_facts(&self.state) };
+            let mut facts = self.facts();
             facts.tunnel_dns = tunnels.iter().find_map(|t| t.resolver());
             for c in self.state.containers.iter().filter(|c| c.running) {
                 facts.containers.insert(c.name.clone(), c.ips.iter().filter_map(|ip| ip.parse().ok()).collect());
@@ -548,6 +567,9 @@ impl Engine {
 
     fn refresh_domains(&mut self) {
         let mut wanted = BTreeSet::new();
+        if self.options.docker_desktop {
+            wanted.extend(DESKTOP_HOST.map(str::to_string));
+        }
         for rule in self.config.policies.iter().flat_map(|p| &p.rules).filter(|r| r.enabled) {
             if let Peer::Domain { name } = &rule.peer {
                 wanted.insert(name.clone());
@@ -574,6 +596,11 @@ impl Engine {
             let _ = tx.send(Msg::Resolved(wanted.into_iter().map(resolve).collect()));
         });
     }
+}
+
+/// Read one of Docker's own files. From inside a container they are only found the way process 1 sees them.
+fn read_of_docker(path: &str) -> std::io::Result<String> {
+    fs::read_to_string(path).or_else(|e| fs::read_to_string(format!("/proc/1/root{path}")).map_err(|_| e))
 }
 
 /// VPN networks and devices as rules refer to them.

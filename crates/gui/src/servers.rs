@@ -2,7 +2,8 @@
 //!
 //! A server is reached by running `netfence relay` on it over SSH. That needs no open port and no
 //! setup beyond a normal login, and it ends by itself when this window is gone. Under Windows the
-//! same command runs in a WSL distribution through `wsl.exe`.
+//! same command runs in a WSL distribution through `wsl.exe`, and on a Mac in the daemon's own
+//! container through `docker exec`.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -108,6 +109,12 @@ pub enum Line {
 }
 
 impl Line {
+    /// Whether the daemon is in a virtual machine on this computer, and does not see the computer itself.
+    #[cfg(target_os = "macos")]
+    pub fn is_docker(&self) -> bool {
+        matches!(self, Line::Relay(Relay { way: Way::Docker, .. }))
+    }
+
     pub fn call(&mut self, request: &Request) -> Result<Response, Trouble> {
         let refused = |message| Trouble { message, lost: false, hopeless: false, remedy: None };
         match self {
@@ -126,6 +133,18 @@ enum Way {
     Ssh(String),
     /// With the name of the distribution.
     Wsl(String),
+    /// In the container that packaging/docker-desktop.sh sets up.
+    Docker,
+}
+
+/// Where Docker Desktop puts its command line tool. Programs started from the Finder do not get the `PATH` of a
+/// terminal, so a plain `docker` is often not found.
+fn docker() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".docker/bin"));
+    let usual = ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/Docker.app/Contents/Resources/bin"].map(PathBuf::from);
+    let found = std::env::split_paths(&path).chain(usual).chain(home).map(|d| d.join("docker")).find(|p| p.is_file());
+    found.unwrap_or_else(|| "docker".into())
 }
 
 pub struct Relay {
@@ -149,7 +168,7 @@ impl Drop for Session {
 }
 
 /// A command that does not open a console window next to ours under Windows.
-fn quiet(program: &str) -> Command {
+fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
     let mut command = Command::new(program);
     #[cfg(windows)]
@@ -202,6 +221,10 @@ impl Relay {
         Relay { way: Way::Wsl(distribution.into()), open: None }
     }
 
+    pub fn docker() -> Self {
+        Relay { way: Way::Docker, open: None }
+    }
+
     fn command(&self) -> Result<Command, String> {
         let address = match &self.way {
             Way::Ssh(address) => address,
@@ -209,6 +232,11 @@ impl Relay {
                 let mut wsl = wsl();
                 wsl.args(["--distribution", distribution, "--cd", "/", "--exec", "netfence", "relay", "--desktop"]);
                 return Ok(wsl);
+            }
+            Way::Docker => {
+                let mut docker = quiet(docker());
+                docker.args(["exec", "-i", "netfence", "netfence", "relay"]);
+                return Ok(docker);
             }
         };
         let (port, host) = ssh_target(address)?;
@@ -222,7 +250,11 @@ impl Relay {
 
     fn connect(&self) -> Result<Session, Trouble> {
         let failed = |message| Trouble { message, lost: false, hopeless: false, remedy: None };
-        let name = if matches!(self.way, Way::Ssh(_)) { "SSH" } else { "WSL" };
+        let name = match self.way {
+            Way::Ssh(_) => "SSH",
+            Way::Wsl(_) => "WSL",
+            Way::Docker => "Docker",
+        };
         let mut command = self.command().map_err(failed)?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| failed(format!("{name} could not be started: {e}. Is it installed?")))?;
@@ -230,8 +262,8 @@ impl Relay {
         let (Some(input), Some(output), Some(errors)) = pipes else { return Err(failed(format!("{name} could not be started"))) };
         let (answer, answers) = channel();
         let (complain, complaints) = channel();
-        // WSL reports its own troubles on standard output.
-        let aside = matches!(self.way, Way::Wsl(_)).then(|| complain.clone());
+        // WSL and Docker report some of their own troubles on standard output.
+        let aside = (!matches!(self.way, Way::Ssh(_))).then(|| complain.clone());
         thread::spawn(move || {
             for line in BufReader::new(output).split(b'\n').map_while(Result::ok) {
                 // Some servers greet with a text first. Answers are always objects.
@@ -280,6 +312,7 @@ impl Relay {
                 Err(match &self.way {
                     Way::Ssh(address) => explain(&text, address),
                     Way::Wsl(_) => explain_wsl(&text),
+                    Way::Docker => explain_docker(&text),
                 })
             }
         }
@@ -305,6 +338,29 @@ fn explain_wsl(text: &str) -> Trouble {
         }
         _ if text.contains("WSL_E_DISTRO_NOT_FOUND") => known("This distribution does not exist any more.", None),
         _ if text.contains("Usage:") => known("This distribution has an older version of Netfence, which has to be updated.", None),
+        _ => {
+            let last = text.lines().map(str::trim).rfind(|l| !l.is_empty());
+            Trouble { message: last.unwrap_or("The connection was closed.").into(), lost: true, hopeless: false, remedy: None }
+        }
+    }
+}
+
+fn explain_docker(text: &str) -> Trouble {
+    let known = |message: &str, hopeless, remedy| Trouble { message: message.into(), lost: false, hopeless, remedy };
+    let start = Some(("In a terminal:", "docker start netfence".to_string()));
+    match () {
+        _ if text.contains("No such container") => {
+            let command = "packaging/install.sh".to_string();
+            known("Netfence is not set up in Docker Desktop yet.", true, Some(("In a terminal, from the Netfence folder:", command)))
+        }
+        _ if text.contains("is not running") => known("The container that Netfence runs in is stopped.", false, start),
+        _ if text.contains("is paused") => {
+            known("The container that Netfence runs in is paused.", false, Some(("In a terminal:", "docker unpause netfence".into())))
+        }
+        _ if text.contains("docker API") || text.contains("docker daemon") => known("Docker Desktop is not running. Start it to go on.", false, None),
+        _ if text.contains("executable file not found") => {
+            known("The container called \"netfence\" is not the one that Netfence runs in.", true, None)
+        }
         _ => {
             let last = text.lines().map(str::trim).rfind(|l| !l.is_empty());
             Trouble { message: last.unwrap_or("The connection was closed.").into(), lost: true, hopeless: false, remedy: None }
@@ -401,6 +457,19 @@ mod tests {
         let gone = "There is no distribution with the supplied name.\nError code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\n";
         assert!(explain_wsl(gone).message.contains("does not exist"));
         assert!(explain_wsl("").lost);
+    }
+
+    #[test]
+    fn complaints_of_docker_turn_into_advice() {
+        let t = explain_docker("Error response from daemon: No such container: netfence\n");
+        assert!(t.hopeless && t.remedy.is_some());
+        let t = explain_docker("Error response from daemon: container 0123 is not running\n");
+        assert_eq!(t.remedy.unwrap().1, "docker start netfence");
+        for off in ["Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?", "failed to connect to the docker API at unix:///x"] {
+            let t = explain_docker(off);
+            assert!(!t.hopeless && t.message.contains("Docker Desktop is not running"), "{off}");
+        }
+        assert!(explain_docker("").lost);
     }
 
     #[test]

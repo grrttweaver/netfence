@@ -89,6 +89,7 @@ impl Theme {
             Node::Target(Target::Container(_)) => self.blue,
             Node::Target(Target::App(_)) => self.violet,
             Node::Peer(Peer::Private | Peer::Host) => self.warning,
+            Node::Adapter(_) => self.good,
             Node::Peer(Peer::Tunnel { .. } | Peer::Vpn { .. } | Peer::Device { .. }) => self.rose,
             Node::Peer(_) => self.teal,
         }
@@ -217,6 +218,14 @@ pub fn icon(painter: &Painter, node: &Node, center: Pos2, size: f32, color: Colo
             frame(-9.5, -8.0, 9.5, 4.5, 2.0);
             line(&[(0.0, 4.5), (0.0, 8.5)]);
             line(&[(-4.5, 8.5), (4.5, 8.5)]);
+        }
+        // A network socket, with its contacts above and the plug's latch below.
+        Node::Adapter(_) => {
+            frame(-9.0, -8.0, 9.0, 8.5, 2.5);
+            line(&[(-5.5, 4.5), (-5.5, -1.0), (5.5, -1.0), (5.5, 4.5), (-5.5, 4.5)]);
+            for x in [-3.6, 0.0, 3.6] {
+                line(&[(x, -5.0), (x, -1.0)]);
+            }
         }
         Node::Peer(Peer::Any) => {
             for (x, y) in [(0.0, 9.0), (7.8, 4.5), (7.8, -4.5)] {

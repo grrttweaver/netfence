@@ -9,6 +9,7 @@ use eframe::egui::{
 use netfence_core::model::{valid_domain, Action, Peer, Protocol, Target};
 use netfence_core::proto::{Assignment, Enforcement, State, Status, VpnState};
 
+use crate::adapters::main_address;
 use crate::graph::{arrange, Graph, Hint, Link, Node, Wire, CARD, GRID};
 use crate::theme::{icon, line_text, regular, semibold, Theme};
 
@@ -104,6 +105,8 @@ pub struct Editor {
     pub vpns: Vec<VpnState>,
     /// Another machine's map. Its applications cannot use this desktop.
     pub remote: bool,
+    /// The map of a virtual machine that only runs containers: no applications, and no VPNs of its own.
+    pub containers_only: bool,
     pub selection: Selection,
     /// Set whenever positions change, so that the window saves them.
     pub moved: bool,
@@ -215,7 +218,7 @@ impl Editor {
             Selection::Nodes(nodes) => {
                 let peers: Vec<Node> = nodes.into_iter().filter(is_place).collect();
                 if peers.is_empty() {
-                    let text = "Containers, applications and tunnels stay on the map while they exist. Delete their wires instead.".into();
+                    let text = "Containers, applications, tunnels and adapters stay on the map while they exist. Only their wires can be deleted.".into();
                     self.toast = Some(Toast { hint: Hint { text, block_rest: None }, until: self.now + 5.0 });
                     return;
                 }
@@ -285,6 +288,10 @@ impl Editor {
         nodes.extend(wires.iter().flat_map(|w| [w.link.from.clone(), w.link.to.clone()]));
         nodes.extend(self.graph.saved.tunnels.iter().map(|t| Node::Peer(Peer::Tunnel { id: t.id.clone() })));
         nodes.extend(self.pos.keys().filter(|n| is_place(n)).cloned());
+        // Most machines have adapters that nobody ever uses. One that was connected stays, so that it can be
+        // seen to have lost its connection.
+        let adapters = state.adapters.iter().map(|a| (a, Node::Adapter(a.interface.clone())));
+        nodes.extend(adapters.filter(|(a, node)| a.connected || self.pos.contains_key(node)).map(|(_, node)| node));
         nodes
     }
 
@@ -317,6 +324,20 @@ impl Editor {
                 };
             }
             Node::Peer(_) => return plain("Address"),
+            Node::Adapter(interface) => {
+                let Some(a) = state.adapters.iter().find(|a| a.interface == *interface) else {
+                    return colored("Not connected".into(), t.muted);
+                };
+                let detail = match main_address(a) {
+                    _ if !a.connected => "Not connected".into(),
+                    // Names such as "wlp4s0" do not tell what it is.
+                    Some(ip) if a.name == a.interface && a.kind != "Other" => format!("{}, {ip}", a.kind),
+                    Some(ip) => ip.into(),
+                    None => "Connected, no address".into(),
+                };
+                let color = if a.connected { t.good } else { t.muted };
+                return Card { title: a.name.clone(), ..colored(detail, color) };
+            }
             Node::Target(target) => target,
         };
         let (exists, running) = match target {
@@ -566,7 +587,11 @@ impl Editor {
             painter.rect(rect, CornerRadius::same(4), t.accent.gamma_multiply(0.1), stroke, StrokeKind::Inside);
         }
         if state.containers.is_empty() && self.graph.saved.apps.is_empty() {
-            let text = "No containers are running. Drag an application onto the map to start.";
+            let text = if self.containers_only {
+                "There are no containers yet. They show up here once they are created."
+            } else {
+                "No containers are running. Drag an application onto the map to start."
+            };
             painter.text(area.center_top() + vec2(0.0, 48.0), Align2::CENTER_CENTER, text, regular(14.0), t.muted);
         }
 
@@ -933,7 +958,7 @@ impl Editor {
         let color = if card.dim { t.text.gamma_multiply(0.75) } else { t.text };
         line_text(&painter, left - vec2(0.0, 9.5 * z), &card.title, semibold(self.font(13.5)), color, room);
         let mut detail = left + vec2(0.0, 10.5 * z);
-        let has_status = matches!(node, Node::Target(_) | Node::Peer(Peer::Tunnel { .. } | Peer::Vpn { .. } | Peer::Device { .. }));
+        let has_status = matches!(node, Node::Target(_) | Node::Adapter(_) | Node::Peer(Peer::Tunnel { .. } | Peer::Vpn { .. } | Peer::Device { .. }));
         if has_status {
             painter.circle_filled(detail + vec2(3.5 * z, 0.0), 3.5 * z, card.color);
             detail.x += 12.0 * z;
@@ -1010,7 +1035,7 @@ impl Editor {
     // ---- Things floating above the canvas ---------------------------------------------------
 
     fn palette(&mut self, ui: &Ui, area: Rect, t: &Theme) -> Option<Ask> {
-        let items: [(&str, &str, Item, Node); 9] = [
+        let mut items: Vec<(&str, &str, Item, Node)> = vec![
             ("Internet", "Any public address", Item::Peer(Peer::Internet), Node::Peer(Peer::Internet)),
             ("Domain name", "Such as api.example.com", Item::Domain, Node::Peer(Peer::Domain { name: String::new() })),
             ("Address or range", "Such as 10.0.0.0/8", Item::Address, Node::Peer(Peer::Cidr { cidr: Default::default() })),
@@ -1021,6 +1046,7 @@ impl Editor {
             ("WireGuard tunnel", "Add one from its .conf file", Item::Tunnel, Node::Peer(Peer::Tunnel { id: String::new() })),
             ("Application", "Run it behind a fence", Item::App, Node::Target(Target::App(String::new()))),
         ];
+        items.retain(|(_, _, item, _)| !(self.containers_only && matches!(item, Item::App | Item::Vpn)));
         let mut clicked = None;
         egui::Area::new(egui::Id::unique("palette")).order(Order::Middle).fixed_pos(area.min + vec2(16.0, 16.0)).show(ui.ctx(), |ui| {
             floating(t).show(ui, |ui| {
@@ -1210,7 +1236,9 @@ impl Editor {
         } else if picker.hint == PICK_ANY {
             known.extend(vpns.keys().cloned());
             known.insert(Node::Peer(Peer::Tunnel { id: String::new() }));
-            known.insert(Node::Target(Target::App(String::new())));
+            if !self.containers_only {
+                known.insert(Node::Target(Target::App(String::new())));
+            }
         } else if picker.hint == PICK_VPN {
             known = vpns.keys().cloned().collect();
         } else {
@@ -1232,6 +1260,7 @@ impl Editor {
                 Node::Peer(Peer::Tunnel { .. }) => "WireGuard tunnel",
                 Node::Peer(Peer::Device { name }) => name,
                 Node::Peer(_) => "Address",
+                Node::Adapter(_) => "Network adapter",
             };
             let detail = match vpns.get(&node) {
                 Some(kind) if matches!(node, Node::Peer(Peer::Device { .. })) => format!("{kind}: {detail}"),
@@ -1379,7 +1408,7 @@ pub fn enforcement<'a>(state: &'a State, target: &Target) -> Option<&'a Enforcem
 /// Traffic cannot be traced back to a name, and nothing comes in through tunnels, so these have
 /// nothing to drag a wire from.
 fn has_port(node: &Node, side: Side) -> bool {
-    side == Side::In || !matches!(node, Node::Peer(Peer::Domain { .. } | Peer::Tunnel { .. }))
+    !matches!(node, Node::Adapter(_)) && (side == Side::In || !matches!(node, Node::Peer(Peer::Domain { .. } | Peer::Tunnel { .. })))
 }
 
 fn link_between(held: &Node, side: Side, other: &Node) -> Link {

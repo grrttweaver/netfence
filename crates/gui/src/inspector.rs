@@ -58,6 +58,10 @@ pub fn show(ui: &Ui, area: Rect, editor: &mut Editor, state: &State, ruleset: &R
                                 peer_card(ui, editor, state, &node, peer, &t);
                                 None
                             }
+                            Node::Adapter(interface) => {
+                                adapter_card(ui, state, &node, interface, &t);
+                                None
+                            }
                         };
                     }
                 });
@@ -293,6 +297,33 @@ fn vpn_details(ui: &mut Ui, editor: &mut Editor, state: &State, interface: &str,
             editor.select(node);
         }
     }
+}
+
+fn adapter_card(ui: &mut Ui, state: &State, node: &Node, interface: &str, t: &Theme) {
+    let Some(a) = state.adapters.iter().find(|a| a.interface == interface) else { return };
+    header(ui, node, &a.name, &format!("{} adapter", a.kind).replace("Other", "Network"), t);
+    let speed = a.speed.map(|s| if s >= 1000 { format!("{} Gbit/s", s as f32 / 1000.0) } else { format!("{s} Mbit/s") });
+    let known = [
+        ("Status", if a.connected { "Connected" } else { "Not connected" }.into()),
+        ("Interface", a.interface.clone()),
+        ("Part of", a.part_of.clone().unwrap_or_default()),
+        ("Addresses", a.addresses.join("\n")),
+        ("Gateway", a.gateway.clone().unwrap_or_default()),
+        ("Speed", speed.unwrap_or_default()),
+        ("Hardware", a.mac.clone()),
+        ("Traffic", format!("{} in, {} out", size(a.received), size(a.sent))),
+    ];
+    facts(ui, &known, t);
+    ui.add_space(6.0);
+    let text = match () {
+        _ if a.carries_internet => "Connections to the internet leave here.",
+        _ if !a.connected => "Nothing can leave here at the moment.",
+        _ if state.adapters.iter().any(|other| other.carries_internet) => "Connections to the internet leave through another adapter.",
+        _ if a.gateway.is_some() => "Connections to the internet go into a VPN or another virtual network first.",
+        _ => "It leads to its own network only.",
+    };
+    ui.label(text);
+    ui.label(RichText::new("Netfence only shows adapters. Rules cannot refer to them yet.").color(t.muted).small());
 }
 
 fn tunnel_card(ui: &mut Ui, editor: &mut Editor, state: &State, node: &Node, id: &str, t: &Theme) -> Option<Ask> {

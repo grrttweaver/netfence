@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use netfence_core::model::{Action, App, Config, Direction, Peer, Policy, Rule, Target};
 use netfence_core::proto::{
-    AppState, Blocked, ContainerState, Counter, Device, Enforcement, Request, Response, State, Status, TunnelState, VpnState,
+    Adapter, AppState, Blocked, ContainerState, Counter, Device, Enforcement, Request, Response, State, Status, TunnelState, VpnState,
 };
 use netfence_core::tunnel::Tunnel;
 
@@ -242,8 +242,34 @@ impl Demo {
                 device("office-printer", "100.92.0.31", "Connecting"),
             ],
         };
+        let ethernet = Adapter {
+            interface: "enp5s0".into(),
+            name: "enp5s0".into(),
+            kind: "Ethernet".into(),
+            connected: true,
+            mac: "02:42:9c:1e:50:07".into(),
+            addresses: vec!["192.168.1.20/24".into()],
+            gateway: Some("192.168.1.1".into()),
+            carries_internet: true,
+            speed: Some(2500),
+            received: self.tick * 310_211 + 18_240_000_000,
+            sent: self.tick * 41_904 + 2_096_000_000,
+            ..Default::default()
+        };
+        let wifi = Adapter {
+            interface: "wlp4s0".into(),
+            name: "wlp4s0".into(),
+            kind: "Wi-Fi".into(),
+            connected: true,
+            mac: "02:42:9c:1e:50:08".into(),
+            addresses: vec!["192.168.8.31/24".into()],
+            received: 48_000_000,
+            sent: 3_100_000,
+            ..Default::default()
+        };
         State {
             config: self.config.without_secrets(),
+            adapters: vec![ethernet, wifi],
             tunnels: tunnels.collect(),
             vpns: vec![netbird],
             containers,

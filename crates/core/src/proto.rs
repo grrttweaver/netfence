@@ -106,6 +106,9 @@ pub struct State {
     /// VPNs that run on this machine independently of us, such as NetBird.
     #[serde(default)]
     pub vpns: Vec<VpnState>,
+    /// The network hardware of this machine. Empty from older daemons, and from one in a virtual machine.
+    #[serde(default)]
+    pub adapters: Vec<Adapter>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -136,6 +139,31 @@ pub struct Device {
     pub ip: String,
     /// In the VPN's own words, such as "Connected".
     pub status: String,
+}
+
+/// A physical network adapter. Netfence only looks at them.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Adapter {
+    /// What the system calls it, such as "eth0".
+    pub interface: String,
+    /// A name for people, where the system has one, or else the same as `interface`.
+    pub name: String,
+    /// "Ethernet", "Wi-Fi" or "Other".
+    pub kind: String,
+    /// Whether there is a cable or a wireless network at the other end.
+    pub connected: bool,
+    pub mac: String,
+    /// With the size of their network, such as "192.168.1.5/24".
+    pub addresses: Vec<String>,
+    /// The bridge or bond it belongs to, which then holds the addresses.
+    pub part_of: Option<String>,
+    pub gateway: Option<String>,
+    /// Whether connections to the internet leave here. A VPN can take that away from every adapter.
+    pub carries_internet: bool,
+    /// In Mbit/s.
+    pub speed: Option<u32>,
+    pub received: u64,
+    pub sent: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
