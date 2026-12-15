@@ -191,3 +191,8 @@ Not possible yet. Containers there run in a Linux virtual machine, so this daemo
 a privileged container with `--pid=host`; that would cover Docker Desktop on Windows too. Applications need a different
 backend, most likely a Network Extension content filter, which requires an Apple entitlement. The GUI and `crates/core`
 are meant to be shared.
+
+## License
+
+[MIT](LICENSE). The Inter typeface has [its own license](crates/gui/fonts/Inter-LICENSE.txt), and so do the Rust libraries
+Netfence is built with.
