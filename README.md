@@ -43,6 +43,23 @@ addresses, gateway, speed and traffic, and for whether connections to the intern
 only shows them: they take no wires, and nothing about them is changed. Bridges, Docker's networks and other virtual
 interfaces are left out.
 
+## The machine's own firewall
+
+A Linux machine often has firewall rules already: from UFW, firewalld, Docker, fail2ban, or written by hand for iptables or
+nftables. Netfence shows the ones that are loaded right now, on this computer and on servers. It never changes them.
+
+- **The Firewall page** lists every rule in plain words and in the order it is tried, with the program that set it up and
+  how often it was used. Click one to see it the way its own tool prints it. Rules that every firewall needs are hidden
+  until you ask for them.
+- **The Firewall button under the map** adds dotted wires: who may connect to the machine, where it may connect to, and
+  which ports lead to a container. Click one for its rules. Whatever a wire cannot express is counted next to the button.
+
+**Ports that Docker publishes go around UFW's rules for incoming connections.** On the map they are wires of their own that lead
+past *This machine*.
+
+A check that Netfence does not know is shown in the words of the tool, so a rule never looks broader than it is. The
+contents of named sets, such as long block lists, are not shown.
+
 ## Servers
 
 The menu at the top switches between this computer and other machines. Each has its own map, and changes you have
@@ -101,6 +118,7 @@ again to update, or with `uninstall` to remove it. Policies are kept in the Dock
   your LAN it counts as part of *Private networks*.
 - Changes take effect without a countdown, because no rule can cut the window off from the daemon.
 - The network adapters on the map are those of the Mac. The window reads them itself, without special rights.
+- The Mac's own firewall is not shown yet. Those of servers are.
 - WireGuard tunnels work. A VPN that runs on the Mac is not found by itself, but its addresses can be wired to.
 - When Docker Desktop starts, containers that start along with it are unfiltered until the daemon is up.
 
@@ -115,7 +133,7 @@ of the maps are in `~/Library/Application Support/netfence`. On a Mac, Ctrl in t
 ## Reading the map
 
 Wires are green for allow, red for block and amber if something at the other end still blocks them. Dashed means not
-applied yet, and moving dots mean traffic right now.
+applied yet, dotted means the machine's own firewall, and moving dots mean traffic right now.
 
 | Mouse and keys | |
 | --- | --- |
@@ -204,13 +222,14 @@ A wire between two fenced nodes puts a rule on each end. Where you placed the no
 - **Applications on a server** can be arranged and fenced from here, but have to be started there, with `netfence run`.
 - **Servers are separate.** Containers on different machines are not nodes on one map, and a wire between them needs an
   address or a VPN device.
-- Members of the `netfence` group can change every policy.
+- Members of the `netfence` group can change every policy and see the machine's firewall rules.
 
 ## Tests
 
     ./dev.sh test            # unit tests
     tests/run.sh             # end to end: real Docker Engine and namespaces in a disposable privileged container
     tests/run.sh gui.sh remote-steps.sh   # manages a server over SSH and locks itself out on purpose
+    tests/run.sh gui.sh firewall-steps.sh # compares what is shown of UFW, Docker and nftables with what gets through
     tests/docker-desktop.sh  # on a Mac: the daemon inside the real Docker Desktop, with containers of its own
     tests/run.sh gui.sh      # draws wires with a mouse, checks that traffic follows, saves screenshots to tests/shots
 

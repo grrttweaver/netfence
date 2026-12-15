@@ -10,6 +10,7 @@ use netfence_core::model::{valid_domain, Action, Peer, Protocol, Target};
 use netfence_core::proto::{Assignment, Enforcement, State, Status, VpnState};
 
 use crate::adapters::main_address;
+use crate::firewall::{Drawn, Layer};
 use crate::graph::{arrange, Graph, Hint, Link, Node, Wire, CARD, GRID};
 use crate::theme::{icon, line_text, regular, semibold, Theme};
 
@@ -31,6 +32,8 @@ enum Hit {
     Wire(Link),
     /// The button that removes a wire.
     Cut(Link),
+    /// A wire of the machine's own firewall.
+    Firewall(Link),
 }
 
 #[derive(Clone)]
@@ -60,6 +63,8 @@ pub enum Selection {
     None,
     Nodes(BTreeSet<Node>),
     Wire(Link),
+    /// A wire of the machine's own firewall, which can only be looked at.
+    Firewall(Link),
 }
 
 /// The searchable list that opens where a wire or a palette item is dropped.
@@ -87,6 +92,8 @@ struct Snapshot {
 pub enum Ask {
     NewApp(Pos2),
     NewTunnel(Pos2),
+    /// Show every rule of the machine's own firewall.
+    Firewall,
 }
 
 struct Card {
@@ -108,6 +115,12 @@ pub struct Editor {
     /// The map of a virtual machine that only runs containers: no applications, and no VPNs of its own.
     pub containers_only: bool,
     pub selection: Selection,
+    /// Whether to show the machine's own firewall as well.
+    pub firewall: bool,
+    /// What there is to show of it, once it is known.
+    pub layer: Option<Layer>,
+    /// Places that are only on the map because the firewall mentions them.
+    guests: BTreeSet<Node>,
     /// Set whenever positions change, so that the window saves them.
     pub moved: bool,
     /// Until then, the inspector puts the cursor into the ports field of a wire just drawn.
@@ -144,18 +157,31 @@ impl Editor {
         let again = self.last_edit.as_ref().is_some_and(|(t, at)| !tag.is_empty() && t == tag && self.now - at < 1.5);
         self.last_edit = Some((tag.into(), self.now));
         if !again {
-            self.undo.push(Snapshot { staged: self.graph.staged.clone(), pos: self.pos.clone() });
+            self.undo.push(self.snapshot());
             self.undo.drain(..self.undo.len().saturating_sub(100));
             self.redo.clear();
         }
     }
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { staged: self.graph.staged.clone(), pos: self.arrangement() }
+    }
+
+    /// Where the nodes are that are there to stay.
+    pub fn arrangement(&self) -> BTreeMap<Node, Pos2> {
+        self.pos.iter().filter(|(n, _)| !self.guests.contains(n)).map(|(n, p)| (n.clone(), *p)).collect()
+    }
+
     fn step(&mut self, back: bool) {
-        let here = Snapshot { staged: self.graph.staged.clone(), pos: self.pos.clone() };
+        let here = self.snapshot();
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(there) = from.pop() else { return };
         to.push(here);
+        let guests: Vec<_> = self.guests.iter().filter_map(|n| Some((n.clone(), *self.pos.get(n)?))).collect();
         (self.graph.staged, self.pos) = (there.staged, there.pos);
+        for (node, at) in guests {
+            self.pos.entry(node).or_insert(at);
+        }
         self.last_edit = None;
         self.toast = None;
         self.moved = true;
@@ -215,10 +241,14 @@ impl Editor {
         match std::mem::take(&mut self.selection) {
             Selection::None => {}
             Selection::Wire(link) => self.disconnect(&link),
+            Selection::Firewall(link) => {
+                self.selection = Selection::Firewall(link);
+                self.say("This belongs to the machine's own firewall, which Netfence only shows.");
+            }
             Selection::Nodes(nodes) => {
-                let peers: Vec<Node> = nodes.into_iter().filter(is_place).collect();
+                let peers: Vec<Node> = nodes.into_iter().filter(|n| is_place(n) && !self.guests.contains(n)).collect();
                 if peers.is_empty() {
-                    let text = "Containers, applications, tunnels and adapters stay on the map while they exist. Only their wires can be deleted.".into();
+                    let text = "This stays on the map while it exists. Only wires that you drew can be deleted.".into();
                     self.toast = Some(Toast { hint: Hint { text, block_rest: None }, until: self.now + 5.0 });
                     return;
                 }
@@ -287,12 +317,34 @@ impl Editor {
         nodes.extend(self.graph.saved.apps.iter().map(|a| Node::Target(Target::App(a.id.clone()))));
         nodes.extend(wires.iter().flat_map(|w| [w.link.from.clone(), w.link.to.clone()]));
         nodes.extend(self.graph.saved.tunnels.iter().map(|t| Node::Peer(Peer::Tunnel { id: t.id.clone() })));
-        nodes.extend(self.pos.keys().filter(|n| is_place(n)).cloned());
+        nodes.extend(self.pos.keys().filter(|n| is_place(n) && !self.guests.contains(n)).cloned());
         // Most machines have adapters that nobody ever uses. One that was connected stays, so that it can be
         // seen to have lost its connection.
         let adapters = state.adapters.iter().map(|a| (a, Node::Adapter(a.interface.clone())));
         nodes.extend(adapters.filter(|(a, node)| a.connected || self.pos.contains_key(node)).map(|(_, node)| node));
         nodes
+    }
+
+    /// The wires of the firewall, as far as both ends are there.
+    fn drawn(&self) -> &[Drawn] {
+        self.layer.as_ref().filter(|_| self.firewall).map_or(&[], |l| &l.wires)
+    }
+
+    /// Let in the places that the firewall mentions, and see off those that it does not mention any more.
+    fn welcome(&mut self, nodes: &mut BTreeSet<Node>) {
+        let ends = self.drawn().iter().flat_map(|w| [w.link.from.clone(), w.link.to.clone()]);
+        let guests: BTreeSet<Node> = ends.filter(|n| !nodes.contains(n)).collect();
+        for gone in self.guests.difference(&guests).filter(|n| !nodes.contains(n)) {
+            self.pos.remove(gone);
+        }
+        // One that got a wire of its own is there to stay now.
+        self.moved |= self.guests.iter().any(|n| nodes.contains(n));
+        nodes.extend(guests.iter().cloned());
+        self.guests = guests;
+    }
+
+    pub fn is_guest(&self, node: &Node) -> bool {
+        self.guests.contains(node)
     }
 
     fn card(&self, node: &Node, state: &State, t: &Theme) -> Card {
@@ -463,6 +515,15 @@ impl Editor {
         Some((room.center().to_vec2() - bounds.center().to_vec2() * zoom, zoom))
     }
 
+    /// Like `path`. Keeps off a wire of ours between the same nodes.
+    fn firewall_path(&self, area: Rect, link: &Link, wires: &[Wire]) -> Option<Vec<Pos2>> {
+        let mut path = self.path(area, link)?;
+        if wires.iter().any(|w| w.link == *link) {
+            path.iter_mut().for_each(|p| p.y += 14.0 * self.zoom);
+        }
+        Some(path)
+    }
+
     fn hit(&self, area: Rect, at: Pos2, nodes: &BTreeSet<Node>, wires: &[Wire]) -> Option<Hit> {
         let reach = (17.0 * self.zoom).max(12.0);
         for node in nodes {
@@ -485,6 +546,13 @@ impl Editor {
             (gap < 9.0 || on_chip).then(|| (gap, Hit::Wire(w.link.clone())))
         };
         let mut hits: Vec<(f32, Hit)> = wires.iter().filter_map(|w| near(&w)).collect();
+        for drawn in self.drawn() {
+            let Some(path) = self.firewall_path(area, &drawn.link, wires) else { continue };
+            let gap = path.windows(2).map(|s| distance_to_segment(at, s[0], s[1])).fold(f32::MAX, f32::min);
+            if gap < 9.0 || at.distance(middle(&path)) < 18.0 {
+                hits.push((gap, Hit::Firewall(drawn.link.clone())));
+            }
+        }
         hits.sort_by(|a, b| a.0.total_cmp(&b.0));
         // The button only exists on the wire being pointed at.
         match hits.first() {
@@ -509,7 +577,7 @@ impl Editor {
         self.seen = self.selection.clone();
         let spot = match &self.selection {
             Selection::Nodes(nodes) if nodes.len() == 1 => nodes.first().and_then(|n| self.rect(area, n)).map(|r| r.right()),
-            Selection::Wire(link) => self.rect(area, &link.to).map(|r| r.right()),
+            Selection::Wire(link) | Selection::Firewall(link) => self.rect(area, &link.to).map(|r| r.right()),
             _ => None,
         };
         let edge = area.right() - INSPECTOR_WIDTH - 48.0;
@@ -541,9 +609,15 @@ impl Editor {
         self.now = time;
 
         let wires = self.graph.wires();
-        self.place_new(&self.nodes(state, &wires), &wires);
+        // For the arrangement it makes no difference whose wires they are.
+        let mut all_wires = wires.clone();
+        all_wires.extend(self.drawn().iter().map(|w| Wire { link: w.link.clone(), rules: vec![] }));
+        let mut nodes = self.nodes(state, &wires);
+        self.welcome(&mut nodes);
+        self.place_new(&nodes, &all_wires);
         // Once more, because an empty map has just got its first places.
-        let nodes = self.nodes(state, &wires);
+        let mut nodes = self.nodes(state, &wires);
+        self.welcome(&mut nodes);
 
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let over = response.contains_pointer();
@@ -564,8 +638,16 @@ impl Editor {
             let beside = hovered_node.as_ref().is_some_and(|n| wire.link.from == *n || wire.link.to == *n);
             self.paint_wire(&painter, area, wire, pointed, beside, &t);
         }
+        for drawn in self.drawn() {
+            let pointed = matches!(&hover, Some(Hit::Firewall(l)) if *l == drawn.link);
+            self.paint_firewall(&painter, area, drawn, &wires, pointed, &t);
+        }
         for wire in &wires {
             self.paint_label(&painter, area, wire, &t);
+        }
+        for drawn in self.drawn() {
+            let Some(path) = self.firewall_path(area, &drawn.link, &wires) else { continue };
+            self.paint_chip(&painter, middle(&path), drawn.label(), drawn.color(&t), &t);
         }
         let mut held = None;
         if let (Some(Drag::Wire(from, side)), Some(at)) = (&self.drag, pointer) {
@@ -576,7 +658,7 @@ impl Editor {
             let fits = held.as_ref().map(|(from, side, _)| {
                 from == node || self.graph.can_connect(&link_between(from, *side, node)).is_ok()
             });
-            self.paint_node(ui, &painter, area, node, &self.card(node, state, &t), hovered, fits, &wires, &t);
+            self.paint_node(ui, &painter, area, node, &self.card(node, state, &t), hovered, fits, &all_wires, &t);
         }
         if let Some((from, side, at)) = held {
             self.paint_held_wire(ui, &painter, area, &from, side, at, &nodes, &t);
@@ -597,7 +679,7 @@ impl Editor {
 
         self.cursor(ui, hover.as_ref(), over);
         let mut ask = self.palette(ui, area, &t);
-        self.controls(ui, area, &nodes, &wires, &t);
+        ask = self.controls(ui, area, &nodes, &all_wires, &t).or(ask);
         self.toast(ui, area, &t);
         ask = self.picker(ui, area, &nodes, &t).or(ask);
         ask
@@ -610,6 +692,7 @@ impl Editor {
             all.extend([Peer::Internet, Peer::Private].map(Node::Peer));
             self.tidy(&all, wires);
         }
+        self.seat_guests();
         for node in nodes {
             if self.pos.contains_key(node) {
                 continue;
@@ -628,6 +711,28 @@ impl Editor {
                 pos2(left, bottom + GRID * 4.0)
             };
             self.add_node(node.clone(), near.unwrap_or_else(below));
+        }
+    }
+
+    /// Guests go to the left of the map: first those that connect to the machine, then the machine itself.
+    fn seat_guests(&mut self) {
+        let settled = self.arrangement();
+        let left = settled.values().map(|p| p.x).fold(f32::MAX, f32::min);
+        let top = settled.values().map(|p| p.y).fold(f32::MAX, f32::min);
+        if settled.is_empty() || self.guests.iter().all(|n| self.pos.contains_key(n)) {
+            return;
+        }
+        let step = vec2(CARD_SIZE.x + 120.0, 0.0);
+        let host = Node::Peer(Peer::Host);
+        let middle = self.pos.get(&host).copied().unwrap_or(pos2(left, top) - step);
+        let sources: BTreeSet<Node> = self.drawn().iter().map(|w| w.link.from.clone()).collect();
+        for node in self.guests.clone() {
+            let near = match () {
+                _ if node == host => middle,
+                _ if sources.contains(&node) => middle - step,
+                _ => middle + step - vec2(0.0, GRID * 4.0),
+            };
+            self.add_node(node, near);
         }
     }
 
@@ -724,6 +829,7 @@ impl Editor {
             match hover {
                 Some(Hit::Cut(link)) => self.disconnect(link),
                 Some(Hit::Wire(link)) => self.selection = Selection::Wire(link.clone()),
+                Some(Hit::Firewall(link)) => self.selection = Selection::Firewall(link.clone()),
                 Some(Hit::Node(node) | Hit::Port(node, _)) => match &mut self.selection {
                     Selection::Nodes(chosen) if modifiers.shift => {
                         if !chosen.remove(node) {
@@ -810,7 +916,7 @@ impl Editor {
             (Some(Drag::Pan | Drag::Nodes(_) | Drag::Palette(_)), _) => CursorIcon::Grabbing,
             (Some(Drag::Wire(..) | Drag::Select(_)), _) | (None, Some(Hit::Port(..))) => CursorIcon::Crosshair,
             (None, Some(Hit::Node(_))) => CursorIcon::Grab,
-            (None, Some(Hit::Wire(_) | Hit::Cut(_))) => CursorIcon::PointingHand,
+            (None, Some(Hit::Wire(_) | Hit::Cut(_) | Hit::Firewall(_))) => CursorIcon::PointingHand,
             (None, None) => return,
         };
         if over || self.drag.is_some() {
@@ -884,6 +990,19 @@ impl Editor {
 
     }
 
+    /// Dotted, because no one drew it and no one can take it away here.
+    fn paint_firewall(&self, painter: &Painter, area: Rect, drawn: &Drawn, wires: &[Wire], pointed: bool, t: &Theme) {
+        let Some(path) = self.firewall_path(area, &drawn.link, wires) else { return };
+        let color = drawn.color(t);
+        let hot = pointed || self.selection == Selection::Firewall(drawn.link.clone());
+        let width = (2.0 * self.zoom).clamp(1.2, 3.0);
+        if hot {
+            painter.add(Shape::line(path.clone(), Stroke::new(width + 7.0, color.gamma_multiply(0.22))));
+        }
+        let color = color.gamma_multiply(if hot { 1.0 } else { 0.72 });
+        painter.extend(Shape::dotted_line(&path, color, (6.0 * self.zoom).max(3.5), width * 0.75));
+    }
+
     /// What a wire carries, drawn after all wires so that none runs across it.
     fn paint_label(&self, painter: &Painter, area: Rect, wire: &Wire, t: &Theme) {
         let Some(path) = self.path(area, &wire.link) else { return };
@@ -891,13 +1010,7 @@ impl Editor {
         let color = self.wire_color(wire, t);
         let mid = middle(&path);
         let label = wire_label(&rules);
-        if !label.is_empty() && self.zoom > 0.45 {
-            let galley = painter.layout_no_wrap(label, semibold(self.font(11.0)), color);
-            let chip = Rect::from_center_size(mid, galley.size() + vec2(14.0, 7.0) * self.zoom);
-            let round = CornerRadius::same((chip.height() / 2.0) as u8);
-            painter.rect(chip, round, t.card, Stroke::new(1.0, color.gamma_multiply(0.55)), StrokeKind::Inside);
-            painter.galley(chip.center() - galley.size() / 2.0, galley, color);
-        }
+        self.paint_chip(painter, mid, label, color, t);
         if self.hot_wire(&wire.link) {
             let at = cut_button(&path);
             painter.circle(at, 10.0, t.bad, Stroke::new(2.0, t.canvas));
@@ -906,6 +1019,17 @@ impl Editor {
                 painter.line_segment([at - vec2(x, y), at + vec2(x, y)], cross);
             }
         }
+    }
+
+    fn paint_chip(&self, painter: &Painter, at: Pos2, label: String, color: Color32, t: &Theme) {
+        if label.is_empty() || self.zoom <= 0.45 {
+            return;
+        }
+        let galley = painter.layout_no_wrap(label, semibold(self.font(11.0)), color);
+        let chip = Rect::from_center_size(at, galley.size() + vec2(14.0, 7.0) * self.zoom);
+        let round = CornerRadius::same((chip.height() / 2.0) as u8);
+        painter.rect(chip, round, t.card, Stroke::new(1.0, color.gamma_multiply(0.55)), StrokeKind::Inside);
+        painter.galley(chip.center() - galley.size() / 2.0, galley, color);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1239,7 @@ impl Editor {
                 self.checkpoint("");
                 // There is only one of each, so an existing node moves here.
                 self.pos.remove(&node);
+                self.guests.remove(&node);
                 self.add_node(node.clone(), world);
                 self.select(node);
             }
@@ -1198,6 +1323,7 @@ impl Editor {
                 }
                 None => {
                     self.checkpoint("");
+                    self.guests.remove(&node);
                     self.add_node(node.clone(), world - vec2(CARD_SIZE.x / 2.0, 0.0));
                     self.select(node);
                 }
@@ -1288,7 +1414,8 @@ impl Editor {
         choices
     }
 
-    fn controls(&mut self, ui: &Ui, area: Rect, nodes: &BTreeSet<Node>, wires: &[Wire], t: &Theme) {
+    fn controls(&mut self, ui: &Ui, area: Rect, nodes: &BTreeSet<Node>, wires: &[Wire], t: &Theme) -> Option<Ask> {
+        let mut ask = None;
         let corner = area.left_bottom() + vec2(16.0, -16.0);
         let area_id = egui::Area::new(egui::Id::unique("controls")).order(Order::Middle).pivot(Align2::LEFT_BOTTOM);
         area_id.fixed_pos(corner).show(ui.ctx(), |ui| {
@@ -1321,9 +1448,40 @@ impl Editor {
                     if button("Redo", &format!("Redo ({key}+Shift+Z)"), !self.redo.is_empty()) {
                         self.step(false);
                     }
+                    if self.containers_only {
+                        return;
+                    }
+                    let toggle = egui::Button::new("Firewall").frame_when_inactive(self.firewall).selected(self.firewall);
+                    let help = "Also show what the machine's own firewall allows and blocks, such as UFW";
+                    if ui.add(toggle).on_hover_text(help).clicked() {
+                        self.show_firewall(!self.firewall);
+                    }
+                    let left_out = self.layer.as_ref().filter(|_| self.firewall).map_or(0, |l| l.left_out);
+                    if left_out > 0 {
+                        let text = if left_out == 1 { "1 rule not drawn".into() } else { format!("{left_out} rules not drawn") };
+                        let button = egui::Button::new(RichText::new(text).color(t.muted)).frame_when_inactive(false);
+                        if ui.add(button).on_hover_text("See all of them on the Firewall page").clicked() {
+                            ask = Some(Ask::Firewall);
+                        }
+                    }
                 });
             });
         });
+        ask
+    }
+
+    pub fn show_firewall(&mut self, on: bool) {
+        self.firewall = on;
+        self.layer = None;
+        if matches!(self.selection, Selection::Firewall(_)) {
+            self.selection = Selection::None;
+        }
+    }
+
+    /// The firewall as it is now. Makes room for it the first time.
+    pub fn set_layer(&mut self, layer: Layer) {
+        self.fit |= self.layer.is_none();
+        self.layer = Some(layer);
     }
 
     /// Say something that did not follow from what the user just did. The map may not have been on

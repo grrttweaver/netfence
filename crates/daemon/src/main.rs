@@ -5,6 +5,7 @@ mod adapter;
 mod appnet;
 mod docker;
 mod engine;
+mod firewall;
 mod launch;
 mod ruleset;
 mod server;

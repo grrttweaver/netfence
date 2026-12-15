@@ -48,6 +48,8 @@ pub enum Request {
     StopApp { id: String },
     /// The rules currently loaded for a target, as nftables prints them.
     Ruleset { target: Target },
+    /// The firewall of the machine itself, whoever set it up.
+    Firewall,
 }
 
 impl Request {
@@ -87,6 +89,7 @@ pub enum Response {
     Error { message: String },
     State { state: Box<State> },
     Text { text: String },
+    Firewall { firewall: Firewall },
     Exited { code: i32 },
 }
 
@@ -164,6 +167,115 @@ pub struct Adapter {
     pub speed: Option<u32>,
     pub received: u64,
     pub sent: u64,
+}
+
+/// The firewall rules of a machine as they are loaded right now, by whatever program. Netfence only looks at them.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Firewall {
+    /// In the order the kernel goes through them.
+    pub lists: Vec<FirewallList>,
+    /// What could not be read.
+    pub problems: Vec<String>,
+    /// How many rules were left out because there are so many.
+    pub omitted: usize,
+}
+
+/// Rules that are tried one after the other until one decides. The chains they are spread over are
+/// resolved. Where several lists have the same hook, a connection has to get through all of them.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct FirewallList {
+    /// "iptables" or "nftables".
+    pub program: String,
+    pub table: String,
+    pub chain: String,
+    /// "input", "output", "forward", "prerouting", "postrouting", or "other" for what is not about IP.
+    pub hook: String,
+    pub priority: i64,
+    /// "IPv4", "IPv6", or empty for both.
+    pub family: String,
+    pub rules: Vec<FirewallRule>,
+    /// What happens to everything else.
+    pub otherwise: Verdict,
+    /// Rules that decide nothing, such as those that write to a log.
+    pub passive: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    #[default]
+    Allow,
+    /// Without an answer to the sender.
+    Drop,
+    Reject,
+    /// Sent on to somewhere else, such as a container.
+    Forward,
+    /// Gets the address of this machine on the way out.
+    Masquerade,
+    Other,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct FirewallRule {
+    pub verdict: Verdict,
+    /// Where `Forward` leads, or what `Other` is.
+    pub target: String,
+    /// Who set it up, such as "UFW", as far as the names of chains and tables tell.
+    pub owner: String,
+    pub traffic: Traffic,
+    /// "IPv4", "IPv6", or empty for both.
+    pub family: String,
+    /// Part of any working firewall, such as letting in answers, and of no interest to most people.
+    pub routine: bool,
+    pub comment: String,
+    pub packets: Option<u64>,
+    /// The chain it is in.
+    pub chain: String,
+    /// The rule as the tool for it prints it.
+    pub text: String,
+}
+
+/// What a firewall rule applies to. Whatever is empty does not matter to the rule.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Traffic {
+    /// Addresses, ranges, or "set NAME".
+    pub from: Vec<String>,
+    /// The same, or `THIS_MACHINE`.
+    pub to: Vec<String>,
+    /// The interface it arrives on.
+    pub input: String,
+    /// The interface it leaves through.
+    pub output: String,
+    pub protocol: String,
+    /// Destination ports and ranges.
+    pub ports: Vec<String>,
+    /// What else has to be true. In words, or else the way the tool for it puts it.
+    pub conditions: Vec<String>,
+}
+
+pub const THIS_MACHINE: &str = "this machine";
+
+impl std::fmt::Display for Traffic {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut parts = vec![];
+        let ports = self.ports.join(", ");
+        match (self.protocol.as_str(), ports.contains([',', '-'])) {
+            ("", _) if ports.is_empty() => {}
+            (protocol, _) if ports.is_empty() => parts.push(protocol.to_string()),
+            (protocol, many) => {
+                parts.push(format!("{protocol} port{} {ports}", if many { "s" } else { "" }).trim().to_string());
+            }
+        }
+        let (from, to) = (self.from.join(", "), self.to.join(", "));
+        for (word, value) in [("from", &from), ("to", &to), ("arriving on", &self.input), ("leaving on", &self.output)] {
+            if !value.is_empty() {
+                parts.push(format!("{word} {value}"));
+            }
+        }
+        let main = parts.join(" ");
+        let main = Some(main).filter(|m| !m.is_empty());
+        f.write_str(&main.into_iter().chain(self.conditions.iter().cloned()).collect::<Vec<_>>().join(", "))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

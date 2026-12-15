@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use netfence_core::model::{Action, App, Config, Direction, Peer, Policy, Rule, Target};
 use netfence_core::proto::{
-    Adapter, AppState, Blocked, ContainerState, Counter, Device, Enforcement, Request, Response, State, Status, TunnelState, VpnState,
+    Adapter, AppState, Blocked, ContainerState, Counter, Device, Enforcement, Firewall, FirewallList, FirewallRule, Request, Response,
+    State, Status, Traffic, TunnelState, Verdict, VpnState, THIS_MACHINE,
 };
 use netfence_core::tunnel::Tunnel;
 
@@ -128,6 +129,7 @@ impl Demo {
             Request::Ruleset { .. } => {
                 return Ok(Response::Text { text: "# The demo does not load any rules.\n".into() });
             }
+            Request::Firewall => return Ok(Response::Firewall { firewall: self.firewall() }),
             Request::Launch { app, .. } => drop(self.running.insert(app)),
             Request::StopApp { id } => drop(self.running.remove(&id)),
             Request::Keep => self.trial = None,
@@ -143,6 +145,95 @@ impl Demo {
             }
         }
         Ok(Response::Ok)
+    }
+
+    /// UFW and Docker, the way they usually meet on one machine.
+    fn firewall(&self) -> Firewall {
+        let list = |hook: &str, table: &str, chain: &str, otherwise, rules| FirewallList {
+            program: "iptables".into(),
+            table: table.into(),
+            chain: chain.into(),
+            hook: hook.into(),
+            rules,
+            otherwise,
+            ..Default::default()
+        };
+        let rule = |verdict, from: &str, to: &str, protocol: &str, port: &str, packets: u64| {
+            let some = |s: &str| if s.is_empty() { vec![] } else { vec![s.to_string()] };
+            let option = |name: &str, value: &str| if value.is_empty() { String::new() } else { format!(" {name} {value}") };
+            let lower = protocol.to_lowercase();
+            let checks = [option("-s", from), option("-d", to), option("-p", &lower), option("--dport", port)].concat();
+            let (chain, target) = match verdict {
+                Verdict::Allow => ("ufw-user-input", "ACCEPT"),
+                _ => ("ufw-user-output", "DROP"),
+            };
+            FirewallRule {
+                verdict,
+                owner: "UFW".into(),
+                traffic: Traffic { from: some(from), to: some(to), protocol: protocol.into(), ports: some(port), ..Default::default() },
+                packets: Some(packets),
+                chain: chain.into(),
+                text: format!("-A {chain}{checks} -j {target}"),
+                ..Default::default()
+            }
+        };
+        let routine = |condition: &str, input: &str, text: &str| FirewallRule {
+            owner: "UFW".into(),
+            routine: true,
+            traffic: Traffic {
+                input: input.into(),
+                conditions: Some(condition.to_string()).filter(|c| !c.is_empty()).into_iter().collect(),
+                ..Default::default()
+            },
+            packets: Some(18_220),
+            chain: "ufw-before-input".into(),
+            text: format!("-A ufw-before-input {text} -j ACCEPT"),
+            ..Default::default()
+        };
+        let (_, _, _, web) = self.containers[0];
+        let published = |port: &str| FirewallRule {
+            verdict: Verdict::Forward,
+            target: format!("{web}:{port}"),
+            owner: "Docker".into(),
+            chain: "DOCKER".into(),
+            text: format!("-A DOCKER ! -i br-5b2f1c90aa17 -p tcp -m tcp --dport {port} -j DNAT --to-destination {web}:{port}"),
+            traffic: Traffic {
+                to: vec![THIS_MACHINE.into()],
+                conditions: vec!["not arriving on br-5b2f1c90aa17".into()],
+                protocol: "TCP".into(),
+                ports: vec![port.into()],
+                ..Default::default()
+            },
+            family: "IPv4".into(),
+            packets: Some(5_120 + self.tick),
+            ..Default::default()
+        };
+        let limited = FirewallRule {
+            verdict: Verdict::Reject,
+            traffic: Traffic {
+                protocol: "TCP".into(),
+                ports: vec!["2222".into()],
+                conditions: vec!["6 or more attempts within 30 s".into()],
+                ..Default::default()
+            },
+            chain: "ufw-user-limit".into(),
+            text: "-A ufw-user-limit -j REJECT --reject-with icmp-port-unreachable".into(),
+            ..rule(Verdict::Allow, "", "", "TCP", "2222", 0)
+        };
+        let input = vec![
+            routine("", "lo", "-i lo"),
+            routine("answers on open connections", "", "-m conntrack --ctstate RELATED,ESTABLISHED"),
+            rule(Verdict::Allow, "", "", "TCP", "22", 214),
+            rule(Verdict::Allow, "192.168.1.0/24", "", "TCP", "9100", 3_801),
+            limited,
+            rule(Verdict::Allow, "", "", "TCP", "2222", 12),
+        ];
+        let lists = vec![
+            FirewallList { family: "IPv4".into(), ..list("prerouting", "nat", "PREROUTING", Verdict::Allow, vec![published("80"), published("443")]) },
+            list("input", "filter", "INPUT", Verdict::Drop, input),
+            list("output", "filter", "OUTPUT", Verdict::Allow, vec![rule(Verdict::Drop, "", "10.9.0.0/16", "", "", 0)]),
+        ];
+        Firewall { lists, ..Default::default() }
     }
 
     fn revert(&mut self) {
