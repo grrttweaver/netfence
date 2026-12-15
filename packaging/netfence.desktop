@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Netfence
+Comment=Network rules for containers and applications
+Exec=netfence-gui
+Icon=network-wired
+Categories=System;Network;Security;
+StartupWMClass=netfence

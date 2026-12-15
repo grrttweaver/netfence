@@ -1,0 +1,16 @@
+[Unit]
+Description=Netfence network policy daemon
+After=network.target docker.service
+
+[Service]
+ExecStart=/usr/local/bin/netfence daemon
+Restart=always
+RestartSec=2
+RuntimeDirectory=netfence
+# Running applications keep this directory hidden only as long as it is not recreated.
+RuntimeDirectoryPreserve=yes
+# Applications outlive a daemon restart, fenced by the rules already in their namespaces.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

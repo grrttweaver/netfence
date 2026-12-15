@@ -1,0 +1,10 @@
+[package]
+name = "netfence-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ipnet = { version = "2.12.3", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+shlex = "2.0.1"
