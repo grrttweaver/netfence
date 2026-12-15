@@ -98,6 +98,7 @@ _opendir
 _opendir$INODE64
 _pause
 _pipe
+_poll
 _posix_memalign
 _posix_spawn_file_actions_adddup2
 _posix_spawn_file_actions_destroy

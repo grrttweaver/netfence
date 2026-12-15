@@ -6,6 +6,8 @@
 # The output of "./build.sh linux" in dist/linux is used instead if it is newer, so a server needs no Rust.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# A Mac has no Linux to install this in, except the one inside Docker Desktop.
+[ "$(uname)" != Darwin ] || exec packaging/docker-desktop.sh "$@"
 [ "$(id -u)" = 0 ] || { echo "Run this with sudo." >&2; exit 1; }
 user="${SUDO_USER:-}"
 

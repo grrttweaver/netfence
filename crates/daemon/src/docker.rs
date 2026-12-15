@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+/// Marks the container that a daemon runs in itself, which does not belong on the map.
+const OWN_LABEL: &str = "app.netfence.daemon";
+
 #[derive(Clone)]
 pub struct Docker {
     socket: PathBuf,
@@ -112,6 +115,9 @@ impl Docker {
 }
 
 fn parse_container(c: &Value) -> Option<Container> {
+    if !c["Labels"][OWN_LABEL].is_null() {
+        return None;
+    }
     // Legacy links add names such as "/web/db"; the real one has a single slash.
     let names = c["Names"].as_array()?.iter().filter_map(Value::as_str);
     let name = names.map(|n| n.trim_start_matches('/')).find(|n| !n.contains('/'))?;
@@ -125,4 +131,16 @@ fn parse_container(c: &Value) -> Option<Container> {
         network_mode: c["HostConfig"]["NetworkMode"].as_str().unwrap_or("").into(),
         ips: ips.filter_map(|ip| ip.as_str()?.parse().ok()).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_daemon_leaves_its_own_container_out() {
+        let container = |labels| serde_json::json!({"Id": "1", "Names": ["/a/b", "/web"], "State": "running", "Labels": labels});
+        assert_eq!(parse_container(&container(serde_json::json!({"x": "y"}))).unwrap().name, "web");
+        assert!(parse_container(&container(serde_json::json!({OWN_LABEL: ""}))).is_none());
+    }
 }

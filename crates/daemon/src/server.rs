@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use netfence_core::proto::{socket_path, Request, Response};
 
 use crate::engine::Msg;
+use crate::firewall;
 use crate::launch::{Caller, Launch};
 use crate::sys::{self, log};
 use crate::Options;
@@ -90,6 +91,10 @@ fn handle(stream: &UnixStream, tx: &Sender<Msg>) -> Result<(), String> {
     let (line, fds) = read_request(stream)?;
     let request: Request = serde_json::from_slice(&line).map_err(|e| format!("bad request: {e}"))?;
 
+    if matches!(request, Request::Firewall) {
+        // Takes a few commands and nothing of the engine, which has better things to do meanwhile.
+        return respond(stream, &Response::Firewall { firewall: firewall::read()? });
+    }
     let Request::Launch { app, env, cwd, attached } = request else {
         let (reply, answer) = channel();
         tx.send(Msg::Request(request, reply)).map_err(|_| GONE)?;

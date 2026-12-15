@@ -1,9 +1,11 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("The netfence daemon only supports Linux so far.");
 
+mod adapter;
 mod appnet;
 mod docker;
 mod engine;
+mod firewall;
 mod launch;
 mod ruleset;
 mod server;
@@ -20,8 +22,9 @@ use netfence_core::proto::{call, socket_path, Request, Response, Status, TunnelS
 
 const USAGE: &str = "\
 Usage:
-  netfence daemon [--allow-user NAME] [--config FILE] [--docker SOCKET]
-                              run the enforcement daemon (root)
+  netfence daemon [--allow-user NAME] [--config FILE] [--docker SOCKET] [--docker-desktop]
+                              run the enforcement daemon (root); with --docker-desktop it runs in a
+                              container, inside the virtual machine of Docker Desktop
   netfence cleanup            remove application namespaces and host rules (root, daemon stopped)
   netfence status             list containers, applications and VPNs
   netfence run APP            run an application in this terminal
@@ -35,6 +38,8 @@ pub struct Options {
     pub allow_user: Option<String>,
     pub config: PathBuf,
     pub docker: PathBuf,
+    /// We are in the virtual machine of Docker Desktop, and the user's computer is the one around it.
+    pub docker_desktop: bool,
     /// Holds the socket and generated files. Hidden from confined applications.
     pub runtime: PathBuf,
 }
@@ -82,9 +87,16 @@ fn daemon(mut args: &[&str]) -> Result<(), String> {
         allow_user: None,
         config: "/etc/netfence/config.json".into(),
         docker: "/run/docker.sock".into(),
+        docker_desktop: false,
         runtime: socket.parent().map(PathBuf::from).unwrap_or_default(),
     };
-    while let [flag, value, rest @ ..] = args {
+    while let [flag, rest @ ..] = args {
+        if *flag == "--docker-desktop" {
+            options.docker_desktop = true;
+            args = rest;
+            continue;
+        }
+        let [value, rest @ ..] = rest else { break };
         match *flag {
             "--allow-user" => options.allow_user = Some((*value).into()),
             "--config" => options.config = value.into(),

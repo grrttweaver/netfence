@@ -1,8 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod adapters;
 mod canvas;
 mod demo;
 mod draft;
+mod firewall;
 mod graph;
 mod inspector;
 mod policies;
@@ -23,13 +25,18 @@ use graph::Node;
 use inspector::{Ask, Ruleset};
 use netfence_core::model::{new_id, App, Peer, Target};
 use netfence_core::tunnel::Tunnel;
-use netfence_core::proto::{Change, Request, Response, State};
+use netfence_core::proto::{Change, Firewall, Request, Response, State};
 use policies::Policies;
 use servers::{Line, Relay, Server, Servers, Trouble};
 use theme::{semibold, Theme};
 use widgets::{field, notice, primary};
 
 const REFRESH: Duration = Duration::from_millis(1500);
+/// Looking at the adapters of a Mac takes a few commands.
+#[cfg(target_os = "macos")]
+const ADAPTER_REFRESH: Duration = Duration::from_secs(5);
+/// The machine's own firewall rarely changes, and is only read while someone looks at it.
+const FIREWALL_REFRESH: f64 = 10.0;
 /// How long a server waits for word that a change is fine before it goes back.
 const TRIAL_SECONDS: u32 = 30;
 /// Without news for this long, what is on the screen may no longer be true.
@@ -84,13 +91,24 @@ enum Event {
     /// The outcome of a request, with the changes it applied, if any.
     Done(Result<(), Trouble>, Option<Vec<Change>>),
     Ruleset(Target, Result<String, String>),
+    Firewall(Result<Firewall, String>),
 }
 
 /// All traffic with one daemon happens here, so a slow answer never freezes the window.
 fn worker(mut line: Line, requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Context) {
     let mut failures = 0;
+    #[cfg(target_os = "macos")]
+    let mut adapters: Option<(std::time::Instant, Vec<netfence_core::proto::Adapter>)> = None;
     loop {
         let state = line.call(&Request::State).and_then(|r| match r {
+            #[cfg(target_os = "macos")]
+            Response::State { mut state } if line.is_docker() => {
+                let fresh = adapters.take().filter(|(at, _)| at.elapsed() < ADAPTER_REFRESH);
+                let (at, found) = fresh.unwrap_or_else(|| (std::time::Instant::now(), adapters::detect()));
+                state.adapters = found.clone();
+                adapters = Some((at, found));
+                Ok(state)
+            }
             Response::State { state } => Ok(state),
             _ => Err(Trouble { message: "unexpected answer from the daemon".into(), lost: false, hopeless: false, remedy: None }),
         });
@@ -115,6 +133,11 @@ fn worker(mut line: Line, requests: Receiver<Request>, events: Sender<Event>, ct
         let event = match (request, result) {
             (Request::Ruleset { target }, Ok(Response::Text { text })) => Event::Ruleset(target, Ok(text)),
             (Request::Ruleset { target }, Err(e)) => Event::Ruleset(target, Err(e.message)),
+            (Request::Firewall, Ok(Response::Firewall { firewall })) => Event::Firewall(Ok(firewall)),
+            (Request::Firewall, Err(e)) if e.message.contains("unknown variant") => {
+                Event::Firewall(Err("The Netfence on this machine is too old for that. Update it to see the firewall.".into()))
+            }
+            (Request::Firewall, Err(e)) => Event::Firewall(Err(e.message)),
             (Request::Apply { changes } | Request::Try { changes, .. }, result) => {
                 Event::Done(result.map(drop), Some(changes))
             }
@@ -154,6 +177,7 @@ fn save_map(file: &PathBuf, map: &BTreeMap<Node, Pos2>) -> Result<(), String> {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Map,
+    Firewall,
     Policies,
 }
 
@@ -175,6 +199,9 @@ struct TunnelDraft {
 #[derive(Clone)]
 enum Place {
     Here,
+    /// The containers of Docker Desktop on this computer. No rule can cut us off from them either.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Docker,
     /// A WSL distribution on this computer. No rule can cut us off from it.
     #[cfg_attr(not(windows), allow(dead_code))]
     Wsl(String),
@@ -183,21 +210,23 @@ enum Place {
 
 impl Place {
     /// What this computer has to offer without being told: itself under Linux, its Linux
-    /// distributions under Windows, and nothing on a Mac.
+    /// distributions under Windows, and the containers of Docker Desktop on a Mac.
     fn local(demo: bool) -> Vec<Place> {
         if demo || cfg!(target_os = "linux") {
             return vec![Place::Here];
         }
         #[cfg(windows)]
         return servers::distributions().into_iter().map(Place::Wsl).collect();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        return vec![Place::Docker];
+        #[cfg(not(any(windows, target_os = "macos")))]
         vec![]
     }
 
     /// Ids of servers have no dots in them.
     fn id(&self) -> String {
         match self {
-            Place::Here => String::new(),
+            Place::Here | Place::Docker => String::new(),
             Place::Wsl(distribution) => format!("wsl.{distribution}"),
             Place::Server(server) => server.id.clone(),
         }
@@ -205,7 +234,7 @@ impl Place {
 
     fn name(&self) -> &str {
         match self {
-            Place::Here => "This computer",
+            Place::Here | Place::Docker => "This computer",
             Place::Wsl(distribution) => distribution,
             Place::Server(server) => &server.name,
         }
@@ -214,6 +243,7 @@ impl Place {
     fn details(&self) -> &str {
         match self {
             Place::Here => "",
+            Place::Docker => "Containers of Docker Desktop",
             Place::Wsl(_) => "WSL on this computer",
             Place::Server(server) => &server.address,
         }
@@ -240,6 +270,11 @@ struct Session {
     error: Option<String>,
     editor: Editor,
     policies: Policies,
+    /// The firewall of the machine itself, once someone has asked for it.
+    firewall: Option<Result<Firewall, String>>,
+    /// When it was last asked for.
+    firewall_asked: Option<f64>,
+    firewall_page: firewall::Page,
     dialog: Option<Dialog>,
     ruleset: Ruleset,
     applied: Option<Vec<Change>>,
@@ -256,6 +291,7 @@ impl Session {
         thread::spawn(move || worker(line, request_rx, event_tx, repaint));
         let mut editor = Editor::new(load_map(&map_file));
         editor.remote = place.distant();
+        editor.containers_only = matches!(place, Place::Docker);
         Session {
             place,
             page: Page::Map,
@@ -267,6 +303,9 @@ impl Session {
             error: None,
             editor,
             policies: Policies::default(),
+            firewall: None,
+            firewall_asked: None,
+            firewall_page: Default::default(),
             dialog: None,
             ruleset: None,
             applied: None,
@@ -336,6 +375,35 @@ impl Session {
                 }
                 Event::Done(Err(e), _) => self.error = Some(e.message),
                 Event::Ruleset(target, result) => self.ruleset = Some((target, result)),
+                Event::Firewall(result) => {
+                    if let (Err(e), true) = (&result, self.editor.firewall) {
+                        self.editor.show_firewall(false);
+                        self.editor.announce(e, time);
+                    }
+                    self.firewall = Some(result);
+                    self.editor.layer = self.editor.layer.take().and_then(|_| self.layer());
+                }
+            }
+        }
+    }
+
+    fn layer(&self) -> Option<firewall::Layer> {
+        Some(firewall::layer(self.firewall.as_ref()?.as_ref().ok()?, self.state.as_ref()?))
+    }
+
+    /// Keep the machine's own firewall up to date while it is on the screen.
+    fn watch_firewall(&mut self, ui: &Ui) {
+        if self.page != Page::Firewall && !(self.page == Page::Map && self.editor.firewall) {
+            return;
+        }
+        let time = ui.input(|i| i.time);
+        if self.firewall_asked.is_none_or(|at| time - at > FIREWALL_REFRESH) {
+            self.firewall_asked = Some(time);
+            let _ = self.requests.send(Request::Firewall);
+        }
+        if self.editor.firewall && self.editor.layer.is_none() {
+            if let Some(layer) = self.layer() {
+                self.editor.set_layer(layer);
             }
         }
     }
@@ -347,7 +415,10 @@ impl Session {
         if self.offline.is_some() || self.state.is_none() {
             return;
         }
-        widgets::choice(ui, &mut self.page, &[(Page::Map, "Map"), (Page::Policies, "Shared policies")]);
+        let mut pages = vec![(Page::Map, "Map"), (Page::Firewall, "Firewall"), (Page::Policies, "Shared policies")];
+        // The one of Docker Desktop's virtual machine would only be mistaken for the one of the Mac.
+        pages.retain(|(page, _)| *page != Page::Firewall || !matches!(self.place, Place::Docker));
+        widgets::choice(ui, &mut self.page, &pages);
         if demo {
             ui.add_space(8.0);
             ui.label(RichText::new("Demo, nothing is enforced").color(t.warning));
@@ -410,7 +481,7 @@ impl Session {
         ui.vertical_centered(|ui| {
             ui.set_max_width(560.0);
             ui.heading(match &self.place {
-                Place::Here => "The netfence daemon is not answering".into(),
+                Place::Here | Place::Docker => "The netfence daemon is not answering".into(),
                 place if trouble.lost => format!("No connection to {}", place.name()),
                 Place::Wsl(distribution) => format!("Netfence is not answering in {distribution}"),
                 Place::Server(server) => format!("Netfence is not answering on {}", server.name),
@@ -426,7 +497,7 @@ impl Session {
             if self.trying.is_some() {
                 let text = "Your last change was not confirmed, so the server undoes it by itself.";
                 ui.label(RichText::new(text).color(t.warning));
-            } else if !trouble.hopeless {
+            } else if !trouble.hopeless && !matches!(self.place, Place::Docker) {
                 ui.label(RichText::new("Rules that are already loaded stay in force.").color(t.muted));
             }
             if trouble.hopeless {
@@ -477,7 +548,9 @@ impl Session {
                 });
             });
         }
+        self.watch_firewall(ui);
         match self.page {
+            Page::Firewall => self.firewall_page.show(ui, &self.firewall, &state),
             Page::Map => {
                 let frame = egui::Frame::new().fill(t.canvas);
                 egui::CentralPanel::default().frame(frame).show(ui, |ui| self.map(ui, &state));
@@ -497,6 +570,9 @@ impl Session {
         let area = ui.available_rect_before_wrap();
         let asked = self.editor.show(ui, state);
         self.take_dropped_file(ui, self.editor.middle(area));
+        if let Some(canvas::Ask::Firewall) = asked {
+            self.page = Page::Firewall;
+        }
         if let Some(canvas::Ask::NewTunnel(at)) = asked {
             self.dialog = Some(Dialog::Tunnel(TunnelDraft { name: String::new(), conf: String::new(), saved: None, at }));
         }
@@ -551,12 +627,13 @@ impl Session {
                 _ => Request::Launch { app: id, env: vec![], cwd: None, attached: false },
             }),
             Some(Ask::Stop(id)) => self.send(Request::StopApp { id }),
+            Some(Ask::Firewall) => self.page = Page::Firewall,
             Some(Ask::Ruleset(target)) => self.send(Request::Ruleset { target }),
         }
         // Wait for the end of a drag before writing the arrangement down.
         if self.editor.moved && !ui.input(|i| i.pointer.any_down()) {
             self.editor.moved = false;
-            if let Some(Err(e)) = self.map_file.as_ref().map(|f| save_map(f, &self.editor.pos)) {
+            if let Some(Err(e)) = self.map_file.as_ref().map(|f| save_map(f, &self.editor.arrangement())) {
                 self.error = Some(format!("the arrangement of the map could not be saved: {e}"));
                 self.map_file = None;
             }
@@ -835,6 +912,7 @@ impl Gui {
                     #[cfg(target_os = "linux")]
                     Place::Here if !self.demo => Line::Local,
                     Place::Here => Line::Demo(Box::new(demo::Demo::new())),
+                    Place::Docker => Line::Relay(Relay::docker()),
                     Place::Wsl(distribution) => Line::Relay(Relay::wsl(distribution)),
                     Place::Server(server) => Line::Relay(Relay::ssh(&server.address)),
                 };

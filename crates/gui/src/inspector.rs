@@ -3,9 +3,10 @@
 use eframe::egui::{self, Align2, Order, Pos2, Rect, RichText, ScrollArea, TextEdit, Ui};
 use netfence_core::model::{Action, Direction, Peer, Policy, Protocol, Target};
 use netfence_core::tunnel::Tunnel;
-use netfence_core::proto::{AppState, Assignment, Blocked, Enforcement, State, Status};
+use netfence_core::proto::{AppState, Assignment, Blocked, Enforcement, State, Status, Verdict};
 
 use crate::canvas::{enforcement, floating, tunnel_status, Editor, Selection, INSPECTOR_WIDTH};
+use crate::firewall;
 use crate::graph::{Link, Node, RuleRef};
 use crate::theme::{icon, semibold, Theme};
 use crate::widgets::{self, choice, combo, notice, section};
@@ -20,6 +21,8 @@ pub enum Ask {
     Stop(String),
     EditRules(Target),
     Ruleset(Target),
+    /// Show every rule of the machine's own firewall.
+    Firewall,
 }
 
 /// The last ruleset fetched from the daemon.
@@ -31,7 +34,7 @@ pub fn show(ui: &Ui, area: Rect, editor: &mut Editor, state: &State, ruleset: &R
         Selection::None => return None,
         Selection::Nodes(nodes) if nodes.len() != 1 => return None,
         Selection::Nodes(_) => None,
-        Selection::Wire(link) => Some(link.clone()),
+        Selection::Wire(link) | Selection::Firewall(link) => Some(link.clone()),
     };
     let node = match &editor.selection {
         Selection::Nodes(nodes) => nodes.first().cloned(),
@@ -48,7 +51,9 @@ pub fn show(ui: &Ui, area: Rect, editor: &mut Editor, state: &State, ruleset: &R
                 // The minimum lets the card grow with its content, which the area around it limits.
                 let height = area.height() - 66.0;
                 ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
-                    if let Some(link) = wire {
+                    if let (Some(link), Selection::Firewall(_)) = (&wire, &editor.selection) {
+                        ask = firewall_card(ui, editor, state, &link.clone(), &t);
+                    } else if let Some(link) = wire {
                         wire_card(ui, editor, &link, &t);
                     } else if let Some(node) = node {
                         ask = match &node {
@@ -56,6 +61,10 @@ pub fn show(ui: &Ui, area: Rect, editor: &mut Editor, state: &State, ruleset: &R
                             Node::Peer(Peer::Tunnel { id }) => tunnel_card(ui, editor, state, &node, id, &t),
                             Node::Peer(peer) => {
                                 peer_card(ui, editor, state, &node, peer, &t);
+                                None
+                            }
+                            Node::Adapter(interface) => {
+                                adapter_card(ui, state, &node, interface, &t);
                                 None
                             }
                         };
@@ -121,6 +130,43 @@ fn wire_card(ui: &mut Ui, editor: &mut Editor, link: &Link, t: &Theme) {
     if ui.button(RichText::new("Remove wire").color(t.bad)).clicked() {
         editor.disconnect(link);
     }
+}
+
+/// What the machine's own firewall has to say between two nodes.
+fn firewall_card(ui: &mut Ui, editor: &mut Editor, state: &State, link: &Link, t: &Theme) -> Option<Ask> {
+    let drawn = editor.layer.as_ref().and_then(|l| l.wires.iter().find(|w| w.link == *link));
+    let (Some(drawn), Some(layer)) = (drawn, &editor.layer) else {
+        editor.selection = Selection::None;
+        return None;
+    };
+    let (from, to) = (link.from.title(&editor.graph.saved), link.to.title(&editor.graph.saved));
+    ui.label(RichText::new(format!("{from}  →  {to}")).font(semibold(15.5)));
+    let mut owners: Vec<&str> = drawn.rules.iter().map(|r| r.owner.as_str()).collect();
+    owners.dedup();
+    ui.label(RichText::new(format!("Set up by {}", owners.join(", "))).color(t.muted).small());
+    ui.add_space(6.0);
+    for (i, rule) in drawn.rules.iter().enumerate() {
+        if i > 0 {
+            ui.separator();
+        }
+        ui.horizontal_top(|ui| {
+            widgets::dot(ui, firewall::color(rule.verdict, t));
+            ui.add(egui::Label::new(firewall::sentence(rule, state)).wrap());
+        });
+        ui.add(egui::Label::new(RichText::new(&rule.text).monospace().size(11.5).color(t.muted)).wrap().selectable(true));
+    }
+    ui.add_space(6.0);
+    let host = Node::Peer(Peer::Host);
+    if drawn.rules.iter().any(|r| r.verdict == Verdict::Forward) {
+        let text = "Forwarded ports never reach the machine itself, so rules for connections into this machine do not apply to them.";
+        notice(ui, t.warning, text);
+    } else if link.to == host {
+        ui.label(format!("Other connections into this machine: {}.", layer.inbound.to_lowercase()));
+    } else if link.from == host {
+        ui.label(format!("Other connections out of this machine: {}.", layer.outbound.to_lowercase()));
+    }
+    ui.add_space(10.0);
+    ui.button("Show all rules").clicked().then_some(Ask::Firewall)
 }
 
 /// One form per entry. The rules within an entry are kept the same.
@@ -233,9 +279,15 @@ fn peer_card(ui: &mut Ui, editor: &mut Editor, state: &State, node: &Node, peer:
         }
         _ => {}
     }
+    if let (Peer::Host, true, Some(layer)) = (peer, editor.firewall, &editor.layer) {
+        facts(ui, &[("Incoming", layer.inbound.into()), ("Outgoing", layer.outbound.into())], t);
+        ui.label(RichText::new("What the machine's own firewall does with connections that no rule mentions.").color(t.muted).small());
+    }
     places_wires(ui, editor, node, t);
     ui.add_space(10.0);
-    if ui.button(RichText::new("Remove from map").color(t.bad)).clicked() {
+    if editor.is_guest(node) {
+        ui.label(RichText::new("It is here because the machine's own firewall mentions it.").color(t.muted).small());
+    } else if ui.button(RichText::new("Remove from map").color(t.bad)).clicked() {
         editor.remove_peer(node);
     }
 }
@@ -243,7 +295,9 @@ fn peer_card(ui: &mut Ui, editor: &mut Editor, state: &State, node: &Node, peer:
 fn places_wires(ui: &mut Ui, editor: &mut Editor, node: &Node, t: &Theme) {
     section(ui, "Connections", None);
     let wires: Vec<_> = editor.graph.wires().into_iter().filter(|w| w.link.from == *node || w.link.to == *node).collect();
-    if wires.is_empty() {
+    let layer = editor.layer.as_ref().filter(|_| editor.firewall);
+    let theirs: Vec<_> = layer.into_iter().flat_map(|l| &l.wires).filter(|w| w.link.from == *node || w.link.to == *node).cloned().collect();
+    if wires.is_empty() && theirs.is_empty() {
         ui.label(RichText::new("None yet. Drag a wire here from a container.").color(t.muted));
     }
     for wire in wires {
@@ -252,6 +306,12 @@ fn places_wires(ui: &mut Ui, editor: &mut Editor, node: &Node, t: &Theme) {
         let title = other.title(&editor.graph.saved);
         if widgets::row(ui, t.good, &format!("{text} {title}"), "") {
             editor.selection = Selection::Wire(wire.link);
+        }
+    }
+    for wire in theirs {
+        let (text, other) = if wire.link.to == *node { ("From", &wire.link.from) } else { ("To", &wire.link.to) };
+        if widgets::row(ui, wire.color(t), &format!("{text} {}", other.title(&editor.graph.saved)), &wire.label()) {
+            editor.selection = Selection::Firewall(wire.link);
         }
     }
 }
@@ -293,6 +353,33 @@ fn vpn_details(ui: &mut Ui, editor: &mut Editor, state: &State, interface: &str,
             editor.select(node);
         }
     }
+}
+
+fn adapter_card(ui: &mut Ui, state: &State, node: &Node, interface: &str, t: &Theme) {
+    let Some(a) = state.adapters.iter().find(|a| a.interface == interface) else { return };
+    header(ui, node, &a.name, &format!("{} adapter", a.kind).replace("Other", "Network"), t);
+    let speed = a.speed.map(|s| if s >= 1000 { format!("{} Gbit/s", s as f32 / 1000.0) } else { format!("{s} Mbit/s") });
+    let known = [
+        ("Status", if a.connected { "Connected" } else { "Not connected" }.into()),
+        ("Interface", a.interface.clone()),
+        ("Part of", a.part_of.clone().unwrap_or_default()),
+        ("Addresses", a.addresses.join("\n")),
+        ("Gateway", a.gateway.clone().unwrap_or_default()),
+        ("Speed", speed.unwrap_or_default()),
+        ("Hardware", a.mac.clone()),
+        ("Traffic", format!("{} in, {} out", size(a.received), size(a.sent))),
+    ];
+    facts(ui, &known, t);
+    ui.add_space(6.0);
+    let text = match () {
+        _ if a.carries_internet => "Connections to the internet leave here.",
+        _ if !a.connected => "Nothing can leave here at the moment.",
+        _ if state.adapters.iter().any(|other| other.carries_internet) => "Connections to the internet leave through another adapter.",
+        _ if a.gateway.is_some() => "Connections to the internet go into a VPN or another virtual network first.",
+        _ => "It leads to its own network only.",
+    };
+    ui.label(text);
+    ui.label(RichText::new("Netfence only shows adapters. Rules cannot refer to them yet.").color(t.muted).small());
 }
 
 fn tunnel_card(ui: &mut Ui, editor: &mut Editor, state: &State, node: &Node, id: &str, t: &Theme) -> Option<Ask> {

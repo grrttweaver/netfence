@@ -1,7 +1,13 @@
 # Netfence
 
-A desktop app for deciding what Docker containers and applications may talk to: on this Linux machine, on servers, or,
-with the window on Windows, in WSL. The window runs on Linux, Windows and macOS.
+A desktop app for deciding what Docker containers and applications may talk to: on this computer or on servers. The
+window runs on Linux, macOS and Windows. What it can fence in on the computer itself differs:
+
+| | Containers | Applications |
+| --- | --- | --- |
+| Linux | Docker Engine | yes |
+| macOS | Docker Desktop | [not yet](#applications-on-macos) |
+| Windows | Docker Engine inside WSL | Linux ones, inside WSL |
 
 Everything is on a map. Containers, applications and destinations are nodes, and a wire from one to another means
 "this may talk to that".
@@ -29,6 +35,30 @@ drop the file on the window. What you wire to the tunnel goes through it, and ev
 **VPNs that already run on this computer**, such as NetBird, Tailscale or a `wg-quick` interface, are found by
 themselves. Drag *VPN* onto the map to pick a whole network or, with NetBird, a single device by name. Netfence only
 decides who may use them and never changes them.
+
+## Network adapters
+
+The machine's physical adapters are on the map as well, as soon as they are connected to something. Click one for its
+addresses, gateway, speed and traffic, and for whether connections to the internet leave there or go into a VPN first. Netfence
+only shows them: they take no wires, and nothing about them is changed. Bridges, Docker's networks and other virtual
+interfaces are left out.
+
+## The machine's own firewall
+
+A Linux machine often has firewall rules already: from UFW, firewalld, Docker, fail2ban, or written by hand for iptables or
+nftables. Netfence shows the ones that are loaded right now, on this computer and on servers. It never changes them.
+
+- **The Firewall page** lists every rule in plain words and in the order it is tried, with the program that set it up and
+  how often it was used. Click one to see it the way its own tool prints it. Rules that every firewall needs are hidden
+  until you ask for them.
+- **The Firewall button under the map** adds dotted wires: who may connect to the machine, where it may connect to, and
+  which ports lead to a container. Click one for its rules. Whatever a wire cannot express is counted next to the button.
+
+**Ports that Docker publishes go around UFW's rules for incoming connections.** On the map they are wires of their own that lead
+past *This machine*.
+
+A check that Netfence does not know is shown in the words of the tool, so a rule never looks broader than it is. The
+contents of named sets, such as long block lists, are not shown.
 
 ## Servers
 
@@ -72,9 +102,25 @@ The list of servers and the arrangement of the maps are in `%APPDATA%\netfence`.
 
 ## macOS
 
-`Netfence.app` is the same window for the Mac, and manages servers only. macOS has no network namespaces, so nothing on
-the Mac itself can be fenced in, and neither can the containers of Docker Desktop there. **It has not been tried on a real
-Mac yet.**
+`Netfence.app` is the same window for the Mac. It manages the containers of Docker Desktop, which are *This computer* in
+the menu, and servers. Applications on the Mac itself [cannot be fenced in yet](#applications-on-macos).
+
+To manage the containers on this Mac, start Docker Desktop, then run this in the Netfence folder, without `sudo`:
+
+    packaging/install.sh
+
+It builds the daemon and starts it as a container called `netfence`, which comes back by itself with Docker Desktop. Run it
+again to update, or with `uninstall` to remove it. Policies are kept in the Docker volume `netfence`.
+
+- **The daemon's container is privileged** and sees all processes of Docker Desktop's virtual machine, because it has to
+  enter the network of other containers.
+- **This machine** on the map is the Mac, at the address that containers know as `host.docker.internal`. At its address in
+  your LAN it counts as part of *Private networks*.
+- Changes take effect without a countdown, because no rule can cut the window off from the daemon.
+- The network adapters on the map are those of the Mac. The window reads them itself, without special rights.
+- The Mac's own firewall is not shown yet. Those of servers are.
+- WireGuard tunnels work. A VPN that runs on the Mac is not found by itself, but its addresses can be wired to.
+- When Docker Desktop starts, containers that start along with it are unfiltered until the daemon is up.
 
 Build it with `./build.sh mac`, unpack `Netfence-mac.zip` on the Mac and move the app to *Applications*. It needs macOS 11
 or later. It is not signed with an Apple certificate, so macOS refuses to open a copy that was downloaded: allow it once under
@@ -87,7 +133,7 @@ of the maps are in `~/Library/Application Support/netfence`. On a Mac, Ctrl in t
 ## Reading the map
 
 Wires are green for allow, red for block and amber if something at the other end still blocks them. Dashed means not
-applied yet, and moving dots mean traffic right now.
+applied yet, dotted means the machine's own firewall, and moving dots mean traffic right now.
 
 | Mouse and keys | |
 | --- | --- |
@@ -105,8 +151,8 @@ This opens the map with made-up containers. It needs no daemon and no root, and 
 
 ## Run it
 
-You need Linux 5.8 or later with systemd, `nftables`, `iproute2`, Rust, and Docker Engine for the container part.
-WireGuard tunnels also need `wireguard-tools`. NetBird is asked through its own `netbird` command.
+On a Mac, see [macOS](#macos). Otherwise you need Linux 5.8 or later with systemd, `nftables`, `iproute2`, Rust, and
+Docker Engine for the container part. WireGuard tunnels also need `wireguard-tools`. NetBird is asked through its own `netbird` command.
 
     ./dev.sh build --release
     sudo packaging/install.sh
@@ -165,8 +211,8 @@ A wire between two fenced nodes puts a rule on each end. Where you placed the no
 - **Root in a container can get around its policy** with NET_ADMIN or NET_RAW. Docker grants NET_RAW by default; drop it
   with `cap_drop: [NET_RAW]`. The app warns about both.
 - **A container has a short unfiltered moment when it starts**, until the daemon reacts to Docker's event. Applications do not.
-- **Docker Desktop is not supported**, because its containers run in a separate virtual machine. Neither are containers
-  using `network_mode: host`; a policy there would firewall the whole machine, so it is refused.
+- **Docker Desktop is only supported on a Mac**, with the daemon [inside its virtual machine](#macos).
+- **Containers using `network_mode: host` are not supported.** A policy there would firewall the whole machine, so it is refused.
 - **Running programs cannot be moved** behind a policy. They have to be started by Netfence.
 - **Tunnels carry outgoing IPv4 only.** One that takes everything blocks IPv6 to the outside for whoever uses it.
 - **A container's own Docker networks stay direct** while it uses a tunnel, and containers whose name has a dot in it are
@@ -176,21 +222,24 @@ A wire between two fenced nodes puts a rule on each end. Where you placed the no
 - **Applications on a server** can be arranged and fenced from here, but have to be started there, with `netfence run`.
 - **Servers are separate.** Containers on different machines are not nodes on one map, and a wire between them needs an
   address or a VPN device.
-- Members of the `netfence` group can change every policy.
+- Members of the `netfence` group can change every policy and see the machine's firewall rules.
 
 ## Tests
 
     ./dev.sh test            # unit tests
     tests/run.sh             # end to end: real Docker Engine and namespaces in a disposable privileged container
     tests/run.sh gui.sh remote-steps.sh   # manages a server over SSH and locks itself out on purpose
+    tests/run.sh gui.sh firewall-steps.sh # compares what is shown of UFW, Docker and nftables with what gets through
+    tests/docker-desktop.sh  # on a Mac: the daemon inside the real Docker Desktop, with containers of its own
     tests/run.sh gui.sh      # draws wires with a mouse, checks that traffic follows, saves screenshots to tests/shots
 
-## Fencing on macOS
+## Applications on macOS
 
-Not possible yet. Containers there run in a Linux virtual machine, so this daemon could run inside it as
-a privileged container with `--pid=host`; that would cover Docker Desktop on Windows too. Applications need a different
-backend, most likely a Network Extension content filter, which requires an Apple entitlement. The GUI and `crates/core`
-are meant to be shared.
+Not possible yet. On Linux an application gets a network namespace of its own, and macOS has nothing like it. Its sandbox can
+close the network for a program, but only tells `localhost` apart from everything else, not one address from another. So
+this needs a different backend: a filtering proxy on `localhost` that is the sandboxed program's only way out, packet filter rules
+for a group that the program runs as, or a Network Extension, which requires an Apple entitlement. The GUI and
+`crates/core` are meant to be shared.
 
 ## License
 
